@@ -31,7 +31,7 @@ The user interface utilizes three buttons, a wheel potentiometer and a [128x64 p
 
 # Building Instructions
 ## Calibrating ATtiny85's Internal Oscillator
-Error-free serial communication with the DFPlayer module requires precise timing. Usually the internal oscillator of the ATtiny85 used for this is sufficiently accurate (at least I haven't had any problems so far). However, the serial communication may not work due to an imprecise oscillator. It is therefore recommended to calibrate it manually. There are numerous instructions on how to do this on the [Internet](http://ernstc.dk/arduino/tinytuner.html). Alternatively, the [TinyICOC](https://github.com/wagiminator/ATtiny84-TinyICOC) or the [TinyCalibrator](https://github.com/wagiminator/ATtiny84-TinyCalibrator) can be used for this.
+Error-free serial communication with the DFPlayer module requires precise timing. Usually the internal oscillator of the ATtiny85 used for this is sufficiently accurate (at least I haven't had any problems so far). However, the serial communication may not work due to an imprecise oscillator. It is therefore recommended to calibrate it manually. There are numerous instructions on how to do this on the [Internet](http://ernstc.dk/arduino/tinytuner.html). Alternatively, the [TinyICOC](https://github.com/wagiminator/ATtiny84-TinyICOC) or the [TinyCalibrator](https://github.com/wagiminator/ATtiny84-TinyCalibrator) can be used for this. The OSCCAL value found this way is entered as OSC_CAL in config.h, the firmware then writes it to the OSCCAL register at startup.
 
 ## Building the TinyDFPlayer
 Solder all of the components onto the circuit board. Connect a 3.7 V Li-Po battery and a 3 W / 4 Ohm speaker to the corresponding pin headers.
@@ -44,32 +44,129 @@ If you want to use the 3D-printed case, first install a [70 * 40 mm speaker](htt
 ![pic5.jpg](https://raw.githubusercontent.com/wagiminator/ATtiny85-TinyDFPlayer/master/documentation/TinyDFPlayer_pic5.jpg)
 ![pic6.jpg](https://raw.githubusercontent.com/wagiminator/ATtiny85-TinyDFPlayer/master/documentation/TinyDFPlayer_pic6.jpg)
 
-## Compiling and Uploading the Software
-### If using the Arduino IDE
-- Make sure you have installed the following core and libraries: 
-  - [ATtinyCore](https://github.com/SpenceKonde/ATTinyCore)
-  - [TinyI2CMaster](https://github.com/technoblogy/tiny-i2c)
-  - [Tiny4kOLED](https://github.com/datacute/Tiny4kOLED)
-  - [DFRobotDFPlayerMini](https://github.com/DFRobot/DFRobotDFPlayerMini)
-- Go to **Tools -> Board -> ATtinyCore** and select **ATtiny25/45/85 (No bootloader)**.
-- Go to **Tools** and choose the following board options:
-  - **Chip:**           ATtiny85
-  - **Clock:**          8 MHz (internal)
-  - Leave the rest at the default settings
-- Connect your programmer to your PC and to the ICSP header of the device.
-- Go to **Tools -> Programmer** and select your ISP programmer (e.g. [USBasp](https://aliexpress.com/wholesale?SearchText=usbasp)).
-- Go to **Tools -> Burn Bootloader** to burn the fuses.
-- Open TinyDFPlayer sketch and click **Upload**.
+# Firmware
+The firmware v2.0 is a complete rewrite in plain C for avr-gcc. It no longer needs any Arduino libraries and takes about 3.7 KB of flash and less than 100 bytes of static RAM (v1.2: 6.5 KB).
 
-### If using the precompiled hex-file
+## Features
+- Plays the MP3 files of the SD card with the folder-play function of the DFPlayer (folders 01..99, files 001..255).
+- Plays the files of a folder one after the other in an endless loop, NEXT jumps to the next file, PREV to the next folder, OK pauses and resumes.
+- Volume control with the wheel potentiometer (31 steps). The volume is read before the first file starts.
+- Remembers the last folder and file in the EEPROM and continues there after switching on. The EEPROM layout is the same as in v1.x, so the position is kept when updating from an older version.
+- Shows folder, file, battery level and volume or pause state on the OLED in large letters, without flicker.
+- Measures the battery voltage, pauses playback when the battery is empty and continues automatically after recharging.
+- Robust communication with the DFPlayer: interrupt-driven full-duplex serial connection, checksum test of all messages, duplicate "track finished" messages are ignored, empty or missing folders are skipped.
+- Shows an error message if no SD card or no folders are found.
+
+![TinyDFPlayer_screens.png](https://raw.githubusercontent.com/wagiminator/ATtiny85-TinyDFPlayer/master/documentation/TinyDFPlayer_screens.png)
+
+## Structure
+The structure follows the [MCU Templates](https://github.com/wagiminator/MCU-Templates).
+
+|File|Content|
+|:-|:-|
+|config.h|central configuration: pins, calibration, button values, battery thresholds, options|
+|makefile|build and upload with avr-gcc and avrdude|
+|platformio.ini / tinydfplayer.ino|build with PlatformIO or the Arduino IDE (ATTinyCore)|
+|src/main.c|application: player control, display, buttons, potentiometer, battery|
+|src/dfplayer.c|DFPlayer Mini protocol: commands, queries, incoming messages|
+|src/uart_soft.c|interrupt-driven full-duplex software UART (Timer0, OC0B, pin change interrupt)|
+|src/millis.c|1 ms system tick (Timer1)|
+|src/ssd1306_txt.c|SSD1306 OLED text functions with 5x8 font (font in flash)|
+|src/i2c_soft.c|software I2C master for the OLED|
+|src/system.h, src/gpio.h|clock, delays, sleep, EEPROM, GPIO and ADC macros for the ATtiny25/45/85|
+
+## How the Firmware Works
+**The serial connection.** The DFPlayer is controlled via a serial connection with 9600 baud. The ATtiny85 has no hardware UART, so it is done in software, but completely interrupt-driven. Timer0 runs freely at 1 MHz; one bit takes 104 timer ticks (-0.16%). For sending, the compare match B unit switches pin OC0B (PB1) by hardware exactly at the beginning of each bit, the interrupt only prepares the next bit and moves the compare value on by one bit time. The bit timing is therefore free of jitter, regardless of what else is going on. For receiving, a pin change interrupt detects the falling edge of the start bit on PB4, after that compare match A samples each bit in its middle. The received bytes end up in a ring buffer of 32 bytes. Both directions work at the same time. This matters because the DFPlayer sends its messages whenever it wants, e.g. when a file has finished, which can be in the middle of a command or a display update. In the simulator, the reception still worked with a baud rate deviation of 4% in both directions.
+
+**The DFPlayer protocol.** Each message is a frame of ten bytes (start byte, version, length, command, feedback flag, 16-bit parameter, 16-bit checksum, end byte). The firmware sends its commands without requesting a feedback and gives the module 30 ms after each command. Queries (number of folders, number of files in a folder) wait up to 500 ms for the matching answer and are repeated once after a timeout. Only answers with the same command code are accepted, so a "track finished" message that arrives in between can't be mistaken for an answer. Incoming frames are only accepted with correct framing and checksum.
+
+**Starting up.** After switching on, the DFPlayer initializes the SD card and then reports that it is ready. The firmware waits for this message (up to 4 seconds) instead of sending a reset command: a reset that the module receives while it is still booting would be carried out later and disturb the first queries. If the message does not come (e.g. after a reset of the ATtiny only, while the module keeps running), the firmware just continues after the timeout. Then it asks for the number of folders, sets the volume, reads the last position from the EEPROM and starts playing.
+
+**Playing.** When a file has finished, the DFPlayer sends a "track finished" message and the firmware starts the next file of the same folder; after the last file the first one follows. Many DFPlayer modules send this message twice. The second message would skip a file, so "track finished" messages within one second after a file was started are ignored. When switching to a folder, its number of files is queried. Folders without files, or folders that do not exist although the module counts them, are skipped.
+
+**Timing and sleep.** Timer1 generates a 1 ms system tick in CTC mode. The main loop runs every 20 ms: it handles the messages of the DFPlayer, reads the potentiometer and the buttons and checks the battery every 40 seconds. In between, the ATtiny sleeps in IDLE mode, from which every interrupt (system tick, serial connection) wakes it up immediately. POWER-DOWN is not possible, as Timer0 has to keep running for the serial connection. Compared to the DFPlayer and the OLED, the ATtiny's share of the current consumption is small anyway.
+
+**Display.** The OLED is a 128x64 pixel SSD1306, but it is initialized as a 128x32 display (multiplex ratio 32, sequential COM pins). Each pixel row is then shown twice, which results in four lines with 21 large characters each, as in the original firmware. There is no frame buffer: every update overwrites all four lines completely with fixed-width text, so the display does not flicker without double buffering. The font and all texts are stored in the flash memory.
+
+**Buttons and potentiometer.** The three buttons pull the RESET pin (PB5) down via the resistor chain R9..R11 against the pull-up resistor R1 (and the internal pull-up of the RESET pin), so each button gives a different voltage. The voltage never falls below 40% of VCC, so the pin keeps its reset function and can still be read by the ADC. The firmware averages eight ADC samples and compares the result with thresholds half-way between the values of the buttons (config.h). A button only counts if it gives the same result in two successive loops (20 ms apart); the action takes place once when the button is pressed. The potentiometer is also averaged over eight samples, gets a hysteresis of 8 ADC steps and is scaled to the volume range 0..30.
+
+**Battery.** The ATtiny85 is powered directly from the battery. To measure its voltage, the internal 1.1 V bandgap reference is measured with VCC as reference: VCC = 1.1 V * 1024 / ADC value. 3.2 V count as 0%, 4.1 V as 100%. When the battery is empty, playback is paused, the display is dimmed and shows a message. As soon as the battery level reaches 10% again (charging via USB), playback continues.
+
+**EEPROM.** Address 0 holds the identifier 55, address 1 the last file and address 2 the last folder, exactly like in firmware v1.x. Only changed bytes are written. Since the EESAVE fuse is set, the EEPROM is preserved when new firmware is uploaded.
+
+## Configuration
+All settings are collected in [config.h](https://github.com/wagiminator/ATtiny85-TinyDFPlayer/blob/master/software/tinydfplayer/config.h) next to the makefile:
+
+|Setting|Default|Description|
+|:-|:-|:-|
+|PIN_SDA, PIN_SCL|PB0, PB2|I2C connection to the OLED|
+|PIN_TXD, PIN_RXD|PB1, PB4|serial connection to the DFPlayer (PIN_TXD must be PB1 = OC0B)|
+|PIN_POTI, PIN_KEYS|PB3, PB5|volume potentiometer and button voltage divider (analog inputs)|
+|OSC_CAL|0|calibrated OSCCAL value of the internal oscillator, 0: use factory value|
+|UART_BAUD|9600|baud rate of the DFPlayer|
+|I2C_CLKRATE|400000|I2C clock rate in Hz|
+|KEY_NEXT, KEY_OK, KEY_PREV|552, 712, 790|ADC values of the pressed buttons|
+|POTI_HYST|8|hysteresis of the potentiometer in ADC steps|
+|VOL_MAX|30|volume at the right stop of the potentiometer (max 30)|
+|OLED_BRIGHT, OLED_DIMM|127, 50|OLED contrast in normal operation and on error or empty battery|
+|BAT_VREF|1100|bandgap voltage of the ATtiny85 in mV (calibrate for an accurate battery display)|
+|BAT_EMPTY, BAT_FULL|3200, 4100|battery voltage in mV at 0% and 100%|
+|BAT_RESUME|10|battery level in % at which playback continues after an empty battery|
+|BAT_INTERVAL|40|time between battery measurements in seconds|
+|EEPROM_SAVE|1|1: remember the last folder and file in the EEPROM|
+|DF_FINISH_GUARD|1000|"track finished" messages within this time (ms) after starting a file are ignored|
+
+The bandgap voltage of the ATtiny85 varies between 1.0 V and 1.2 V. For an accurate battery display, measure VCC with a multimeter, compare it with the value calculated by the firmware and adjust BAT_VREF accordingly (BAT_VREF = 1100 * real voltage / displayed voltage).
+
+## Installing the Firmware
+An AVR ISP programmer (USBasp or USBtinyISP) is required to flash the firmware. Suitable programmers to build yourself can be found in the [AVR-Programmer](https://github.com/wagiminator/AVR-Programmer) repository, otherwise a cheap [USBasp](https://aliexpress.com/wholesale?SearchText=usbasp) does the job as well. Connect the programmer to the PC via USB and to the ICSP header of the TinyDFPlayer.
+
+The precompiled firmware is [software/tinydfplayer/bin/tinydfplayer.hex](https://github.com/wagiminator/ATtiny85-TinyDFPlayer/raw/master/software/tinydfplayer/bin/tinydfplayer.hex). The fuses are:
+
+|Fuse|Value|Meaning|
+|:-|:-|:-|
+|low|0xE2|internal 8 MHz RC oscillator, no clock divider|
+|high|0xD5|ISP enabled, EEPROM preserved through chip erase, brown-out detection at 2.7 V|
+|extended|0xFF|no self-programming|
+
+Compared to firmware v1.x, only the high fuse has changed (0xD7 -> 0xD5): the brown-out detection keeps the ATtiny in reset below 2.7 V, so it can't write wrong values to the EEPROM when the battery is nearly empty. At 8 MHz, the ATtiny85 needs at least 2.7 V anyway.
+
+### Uploading in the Web Browser
+The easiest way: open the [AVR ISP Programmer Web App](https://wagiminator.github.io/apps/avrisp/) in Chrome, Edge or Opera on a desktop computer. Nothing needs to be installed.
+- Connect the programmer to the PC and to the TinyDFPlayer, click "Choose programmer" and select it.
+- Click "Read chip info", then set the fuses to low 0xE2, high 0xD5, extended 0xFF and click "Write changed fuses".
+- Open tinydfplayer.hex and click "Flash firmware".
+
+### Uploading with the Python Tool avrprog
+[avrprog.py](https://github.com/wagiminator/MCU-Flash-Tools/blob/main/avrprog.py) from the [MCU-Flash-Tools](https://github.com/wagiminator/MCU-Flash-Tools) is a small single-file tool for USBasp and USBtinyISP that detects the programmer and the chip automatically. Download it, install PyUSB (`pip install pyusb`) and run:
+```
+python3 avrprog.py -f tinydfplayer.hex -l 0xe2 -H 0xd5 -E 0xff
+```
+Linux users need a udev rule for the programmer first, see the [avrprog description](https://github.com/wagiminator/MCU-Flash-Tools#avrprog).
+
+### Uploading with avrdude
 - Make sure you have installed [avrdude](https://learn.adafruit.com/usbtinyisp/avrdude).
-- Connect your programmer to your PC and to the ICSP header of the device.
-- Open a terminal.
-- Navigate to the folder with the hex-file.
+- Open a terminal and navigate to the folder software/tinydfplayer/bin.
 - Execute the following command (if necessary replace "usbasp" with the programmer you use):
   ```
-  avrdude -c usbasp -p t85 -U lfuse:w:0xe2:m -U hfuse:w:0xd7:m -U efuse:w:0xff:m -U flash:w:tinyDFPlayer_v1.2.hex
+  avrdude -c usbasp -p t85 -U lfuse:w:0xe2:m -U hfuse:w:0xd5:m -U efuse:w:0xff:m -U flash:w:tinydfplayer.hex
   ```
+
+### Compiling and Uploading with the Makefile
+- Install the toolchain: `sudo apt install build-essential gcc-avr avr-libc avrdude`
+- Adjust config.h if necessary.
+- Open a terminal in the folder software/tinydfplayer.
+- Run `make fuses` once, then `make flash` (use `PROGRMR=...` for another programmer, e.g. `make flash PROGRMR=usbtiny`).
+
+### Compiling and Uploading with the Arduino IDE
+- Install [ATTinyCore](https://github.com/SpenceKonde/ATTinyCore). No further libraries are needed.
+- Open software/tinydfplayer/tinydfplayer.ino.
+- Select board "ATtiny25/45/85 (No bootloader)", chip "ATtiny85", clock "8 MHz (internal)", B.O.D. "B.O.D. Enabled (2.7v)", "Save EEPROM: EEPROM retained" and the programmer "USBasp (ATTinyCore)".
+- Run "Burn Bootloader" once to set the fuses, then "Upload Using Programmer".
+
+### Compiling and Uploading with PlatformIO
+- Open the folder software/tinydfplayer in PlatformIO.
+- Run `pio run -t fuses` once, then `pio run -t upload`.
 
 # Operating Instructions
 ## Preparing the SD-Card
@@ -84,9 +181,39 @@ $ dot_clean /Volumes/SD-Card
 Insert the SD card into the corresponding slot of the DFPlayer Mini module.
 
 ## Operating the TinyDFPlayer
-The device is switched on with the power switch. The two outer buttons are used to switch files and folders. The middle button is used to switch between pause and play. The wheel potentiometer is for choosing the volume. All necessary information is displayed on the OLED. To charge the battery, connect a 5V power supply via the micro USB port.
+The device is switched on with the power switch. The display shows "Starting..." until the DFPlayer has read the SD card (one to four seconds), then the player continues with the folder and file that were played last.
+
+|Control|Function|
+|:-|:-|
+|PREV (left button)|switch to the next folder and play its first file (after the last folder the first one follows)|
+|OK (middle button)|pause / resume playback|
+|NEXT (right button)|play the next file of the current folder (after the last file the first one follows)|
+|VOLUME (wheel)|set the volume (0..30)|
+
+Note that, as in the original firmware, the PREV button switches to the *next folder* and not back. When a file has finished, the next file of the same folder is played. All necessary information is displayed on the OLED:
+
+|Line|Content|
+|:-|:-|
+|1|title|
+|2|current folder and number of folders|
+|3|current file and number of files in the folder|
+|4|battery level and volume, or "< Pause >" while paused|
+
+If the SD card is missing, can't be read or has no folders, the display shows "ERROR - Check SD-Card and start again !". The firmware then stops; switch the device off, check the SD card and switch it on again. When the battery is empty, playback is paused and the display shows "Battery empty - Please recharge !". To charge the battery, connect a 5V power supply via the micro USB port (the red LED lights up while charging, the blue one when the battery is full). Playback continues automatically as soon as the battery is charged to 10%.
 
 ![pic2.jpg](https://raw.githubusercontent.com/wagiminator/ATtiny85-TinyDFPlayer/master/documentation/TinyDFPlayer_pic2.jpg)
+
+# References, Links and Notes
+- [DFPlayer Mini Wiki (DFRobot)](https://wiki.dfrobot.com/DFPlayer_Mini_SKU_DFR0299): module, serial protocol and commands
+- [ATtiny25/45/85 Datasheet](https://ww1.microchip.com/downloads/en/DeviceDoc/Atmel-2586-AVR-8-bit-Microcontroller-ATtiny25-ATtiny45-ATtiny85_Datasheet.pdf)
+- [SSD1306 Datasheet](https://cdn-shop.adafruit.com/datasheets/SSD1306.pdf)
+- [TP4056 Datasheet](https://datasheet.lcsc.com/szlcsc/1904031009_TPOWER-TP4056_C382139.pdf), [DW01A Datasheet](https://datasheet.lcsc.com/szlcsc/1901091236_PUOLOP-DW01A_C351410.pdf)
+- [MCU Templates](https://github.com/wagiminator/MCU-Templates): code base and style of the firmware
+- [MCU Flash Tools](https://github.com/wagiminator/MCU-Flash-Tools) and [AVR ISP Programmer Web App](https://wagiminator.github.io/apps/avrisp/)
+- [AVR-Programmer](https://github.com/wagiminator/AVR-Programmer): ISP programmers to build yourself
+- [TinyCalibrator](https://github.com/wagiminator/ATtiny84-TinyCalibrator) and [TinyICOC](https://github.com/wagiminator/ATtiny84-TinyICOC): oscillator calibration
+- Firmware v1.x was based on [DFRobotDFPlayerMini](https://github.com/DFRobot/DFRobotDFPlayerMini), [Tiny4kOLED](https://github.com/datacute/Tiny4kOLED) and [TinyI2CMaster](https://github.com/technoblogy/tiny-i2c). Firmware v2.0 no longer uses them; the OLED text functions are based on [ssd1306_txt](https://github.com/wagiminator/MCU-Templates/tree/main/Libraries/gcc) of the MCU Templates (which in turn credits Neven Boyanov, Stephen Denne and David Johnson-Davies).
+- The older firmware versions are available in the [Git history](https://github.com/wagiminator/ATtiny85-TinyDFPlayer/commits/master) of this repository.
 
 # License
 ![license.png](https://i.creativecommons.org/l/by-sa/3.0/88x31.png)
