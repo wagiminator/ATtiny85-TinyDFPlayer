@@ -1,6 +1,6 @@
 // ===================================================================================
 // Project:   TinyDFPlayer - MP3-Player based on ATtiny85 and DFPlayer Mini
-// Version:   v2.0
+// Version:   v2.1
 // Year:      2026
 // Author:    Stefan Wagner
 // Github:    https://github.com/wagiminator

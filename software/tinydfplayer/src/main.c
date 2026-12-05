@@ -1,6 +1,6 @@
 // ===================================================================================
 // Project:   TinyDFPlayer - MP3-Player based on ATtiny85 and DFPlayer Mini
-// Version:   v2.0
+// Version:   v2.1
 // Year:      2026
 // Author:    Stefan Wagner
 // Github:    https://github.com/wagiminator
@@ -14,6 +14,8 @@
 // module, an I2C OLED, a volume potentiometer and three buttons. The firmware uses
 // the folder-play function of the DFPlayer (folders 01..99 with files 001..255).
 // The last folder and file are stored in the EEPROM and resumed after power-up.
+// The screen shows play/pause state and battery level in the title bar, folder and
+// file number in large 7-segment digits and the volume as a bar graph.
 //
 //                                  +-\/-+
 // Buttons (ADC0) ----------- PB5  1|°   |8  Vcc
@@ -53,7 +55,7 @@
 #include "millis.h"             // for millis counter (Timer1)
 #include "uart_soft.h"          // for serial connection to DFPlayer (Timer0)
 #include "dfplayer.h"           // for DFPlayer functions
-#include "ssd1306_txt.h"        // for OLED text functions
+#include "ssd1306_page.h"       // for OLED graphics (page rendering)
 
 // Parameter checks
 #if VOL_MAX > 30
@@ -82,20 +84,35 @@ enum { KEY_NONE = 0, KEY_PRESSED_NEXT, KEY_PRESSED_OK, KEY_PRESSED_PREV };
 #define LOOP_TIME       20
 
 // Text strings stored in flash
-const char TXT_HEADER[] PROGMEM = "-( Tiny MP3 Player )-";
+const char TXT_TITLE[]  PROGMEM = "Tiny MP3 Player";
 const char TXT_START[]  PROGMEM = "Starting...";
 const char TXT_ERROR1[] PROGMEM = "!!!     ERROR     !!!";
 const char TXT_ERROR2[] PROGMEM = "Check SD-Card and";
 const char TXT_ERROR3[] PROGMEM = "start again !";
 const char TXT_EMPTY1[] PROGMEM = "!!! Battery empty !!!";
 const char TXT_EMPTY2[] PROGMEM = "Please recharge !";
-const char TXT_FOLDER[] PROGMEM = "Folder:    ";
-const char TXT_FILE[]   PROGMEM = "File:      ";
-const char TXT_OF[]     PROGMEM = " of ";
-const char TXT_BAT[]    PROGMEM = "Bat:";
-const char TXT_PERC[]   PROGMEM = "%   ";
-const char TXT_PAUSE[]  PROGMEM = " < Pause >";
-const char TXT_VOLUME[] PROGMEM = "Volume:";
+
+// Icons (SSD1306 format: columns of 8 pixels, LSB on top)
+const uint8_t ICON_PLAY[] PROGMEM = {           // 7x8
+  0x7F, 0x3E, 0x3E, 0x1C, 0x1C, 0x08, 0x08
+};
+const uint8_t ICON_PAUSE[] PROGMEM = {          // 5x8
+  0x7F, 0x7F, 0x00, 0x7F, 0x7F
+};
+const uint8_t ICON_SPEAKER[] PROGMEM = {        // 7x8
+  0x1C, 0x1C, 0x3E, 0x7F, 0x00, 0x1C, 0x22
+};
+const uint8_t ICON_FOLDER[] PROGMEM = {         // 13x16
+  0xFF, 0x01, 0x01, 0x01, 0x01, 0x02, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0xFC,
+  0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01
+};
+const uint8_t ICON_NOTE[] PROGMEM = {           // 10x16
+  0x80, 0xC0, 0xC0, 0xC0, 0xFF, 0x05, 0x85, 0xC5, 0xC5, 0xFF,
+  0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00
+};
+
+// Screens
+enum { SCREEN_START, SCREEN_MAIN, SCREEN_ERROR, SCREEN_EMPTY };
 
 // Global variables
 uint8_t  folder  = 1;           // current folder
@@ -154,40 +171,97 @@ uint8_t BAT_read(void) {
 // Display Functions
 // ===================================================================================
 
-// Print string from flash
-void OLED_printP(const char* p) {
-  char c;
-  while((c = pgm_read_byte(p++))) OLED_write(c);
+// Screen layout (128x64 OLED, rows 0..15 yellow, rows 16..63 blue):
+// - title bar  (y  4): play/pause icon, title, battery icon
+// - main area  (y 19): folder icon and number (left), note icon and file (right)
+// - volume bar (y 56): speaker icon, one bar per volume step, volume (right aligned)
+uint8_t screen;                                 // current screen
+
+// Draw string from flash horizontally centered
+void UI_printCenter(uint8_t y, const char* str) {
+  OLED_print((OLED_WIDTH - OLED_textWidth(strlen_P(str))) / 2, y, str);
 }
 
-// Print number with three digits and leading spaces
-void OLED_printNum(uint8_t value) {
-  OLED_printSegment(value, 3, 1, 0);
-}
-
-// Show a screen with up to three text lines (line 1 stays empty)
-void OLED_screen(const char* l0, const char* l2, uint8_t x2, const char* l3) {
-  OLED_clear();
-  OLED_cursor(0, 0);  OLED_printP(l0);
-  OLED_cursor(x2, 2); OLED_printP(l2);
-  if(l3) {
-    OLED_cursor(0, 3); OLED_printP(l3);
+// Draw number with 7-segment digits (with leading zeros)
+void UI_drawNumber(uint8_t x, uint8_t y, uint8_t value, uint8_t digits) {
+  x += (digits - 1) * 16;                       // start with last digit
+  while(digits--) {
+    OLED_drawDigit(x, y, value % 10);           // draw digit
+    value /= 10;                                // next digit
+    x -= 16;                                    // 13 pixels digit + 3 pixels space
   }
 }
 
-// Update main screen; every line is overwritten completely, so no flicker
-void OLED_update(void) {
-  OLED_cursor(0, 0); OLED_printP(TXT_HEADER);
-  OLED_cursor(0, 1); OLED_printP(TXT_FOLDER);
-  OLED_printNum(folder); OLED_printP(TXT_OF); OLED_printNum(folders);
-  OLED_cursor(0, 2); OLED_printP(TXT_FILE);
-  OLED_printNum(file);   OLED_printP(TXT_OF); OLED_printNum(files);
-  OLED_cursor(0, 3); OLED_printP(TXT_BAT);
-  OLED_printNum(batlevel); OLED_printP(TXT_PERC);
-  if(paused) OLED_printP(TXT_PAUSE);
-  else {
-    OLED_printP(TXT_VOLUME); OLED_printNum(volume);
+// Draw battery icon (17x7) with four segments
+void UI_drawBattery(uint8_t x, uint8_t y) {
+  OLED_fillRect(x, y, 15, 1);                   // outline
+  OLED_fillRect(x, y + 6, 15, 1);
+  OLED_fillRect(x, y, 1, 7);
+  OLED_fillRect(x + 14, y, 1, 7);
+  OLED_fillRect(x + 15, y + 2, 2, 3);           // terminal
+  uint8_t seg = (batlevel * 4 + 50) / 100;      // number of segments (0..4)
+  for(uint8_t i=0; i<seg; i++) OLED_fillRect(x + 2 + i * 3, y + 2, 2, 3);
+}
+
+// Draw volume bar: one bar per step, height rising from 1 to 8 pixels
+void UI_drawVolume(uint8_t x, uint8_t y) {
+  for(uint8_t i=0; i<VOL_MAX; i++, x+=3) {
+    uint8_t h = ((i + 1) * 16 + VOL_MAX) / (VOL_MAX * 2); // rounded (i+1)*8/VOL_MAX
+    if(!h) h = 1;
+    if(i < volume) OLED_fillRect(x, y + 8 - h, 2, h);   // set step: bar
+    else           OLED_fillRect(x, y + 7, 1, 1);       // unset step: dot
   }
+}
+
+// Draw the current screen (called once for each page by OLED_render)
+void UI_draw(void) {
+  switch(screen) {
+    case SCREEN_START:
+      UI_printCenter( 4, TXT_TITLE);
+      UI_printCenter(32, TXT_START);
+      break;
+    case SCREEN_ERROR:
+      UI_printCenter( 4, TXT_ERROR1);
+      UI_printCenter(26, TXT_ERROR2);
+      UI_printCenter(38, TXT_ERROR3);
+      break;
+    case SCREEN_EMPTY:
+      UI_printCenter( 4, TXT_EMPTY1);
+      UI_printCenter(32, TXT_EMPTY2);
+      break;
+    default:
+      // Title bar
+      if(paused) OLED_drawBitmap(0, 4, 5, 8, ICON_PAUSE);
+      else       OLED_drawBitmap(0, 4, 7, 8, ICON_PLAY);
+      OLED_print(12, 4, TXT_TITLE);
+      UI_drawBattery(111, 4);
+      // Folder and file
+      OLED_drawBitmap(2, 31, 13, 16, ICON_FOLDER);
+      UI_drawNumber(24, 19, folder, 2);
+      if(file < 100) {
+        OLED_drawBitmap(72, 31, 10, 16, ICON_NOTE);
+        UI_drawNumber(92, 19, file, 2);
+      }
+      else {                                    // three digits: move to the left
+        OLED_drawBitmap(67, 31, 10, 16, ICON_NOTE);
+        UI_drawNumber(81, 19, file, 3);
+      }
+      // Volume bar
+      OLED_drawBitmap(0, 56, 7, 8, ICON_SPEAKER);
+      UI_drawVolume(7 + (110 - (VOL_MAX * 3 - 1)) / 2, 56); // centered
+      if(volume < 10) OLED_drawChar(123, 56, '0' + volume);
+      else {
+        OLED_drawChar(117, 56, '0' + volume / 10);
+        OLED_drawChar(123, 56, '0' + volume % 10);
+      }
+      break;
+  }
+}
+
+// Show screen
+void UI_show(uint8_t newscreen) {
+  screen = newscreen;
+  OLED_render(UI_draw);
 }
 
 // ===================================================================================
@@ -196,8 +270,8 @@ void OLED_update(void) {
 
 // Show error screen and stop
 void PLAYER_error(void) {
-  OLED_screen(TXT_ERROR1, TXT_ERROR2, 0, TXT_ERROR3);
   OLED_contrast(OLED_DIMM);                     // dimm display
+  UI_show(SCREEN_ERROR);                        // show error screen
   DF_sleep();                                   // put DFPlayer to sleep
   INT_disable();                                // no wake-up
   SLEEP_set_PDOWN();                            // stop until switched off
@@ -228,7 +302,7 @@ void PLAYER_start(void) {
   EEPROM_write(EE_ADDR_FILE,   file);           // store file and folder
   EEPROM_write(EE_ADDR_FOLDER, folder);         // (only changed bytes are written)
   #endif
-  OLED_update();                                // update display
+  UI_show(SCREEN_MAIN);                         // update display
 }
 
 // Check battery, wait for recharging if empty
@@ -237,7 +311,7 @@ void PLAYER_checkBattery(void) {
   if(!batlevel) {                               // battery empty?
     if(!paused) DF_pause();                     // pause player
     OLED_contrast(OLED_DIMM);                   // dimm display
-    OLED_screen(TXT_EMPTY1, TXT_EMPTY2, 15, NULL);
+    UI_show(SCREEN_EMPTY);                      // show empty battery screen
     do {
       uint32_t start = MIL_read();
       while(MIL_read() - start < 1000) SLEEP_now(); // check once per second
@@ -267,9 +341,7 @@ int main(void) {
   // Start screen
   OLED_init();                                  // init OLED
   OLED_contrast(OLED_BRIGHT);                   // set normal brightness
-  OLED_clear();                                 // clear screen
-  OLED_cursor(0, 0); OLED_printP(TXT_HEADER);
-  OLED_cursor(0, 1); OLED_printP(TXT_START);
+  UI_show(SCREEN_START);                        // show start screen
 
   // Start DFPlayer
   volume = POTI_getVolume();                    // read volume setting first
@@ -319,7 +391,7 @@ int main(void) {
     if(newvol != volume) {
       volume = newvol;
       DF_volume(volume);
-      OLED_update();
+      UI_show(SCREEN_MAIN);
     }
 
     // Check buttons (key must be stable for two loops)
@@ -340,7 +412,7 @@ int main(void) {
           paused = !paused;
           if(paused) DF_pause();
           else       DF_resume();
-          OLED_update();
+          UI_show(SCREEN_MAIN);
           break;
         default:
           break;
@@ -352,7 +424,7 @@ int main(void) {
     if(MIL_read() - battime >= (uint32_t)BAT_INTERVAL * 1000) {
       battime = MIL_read();
       PLAYER_checkBattery();
-      OLED_update();
+      UI_show(SCREEN_MAIN);
     }
   }
 }
