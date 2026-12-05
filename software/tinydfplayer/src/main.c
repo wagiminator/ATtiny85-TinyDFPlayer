@@ -1,6 +1,6 @@
 // ===================================================================================
 // Project:   TinyDFPlayer - MP3-Player based on ATtiny85 and DFPlayer Mini
-// Version:   v2.1
+// Version:   v2.2
 // Year:      2026
 // Author:    Stefan Wagner
 // Github:    https://github.com/wagiminator
@@ -15,7 +15,8 @@
 // the folder-play function of the DFPlayer (folders 01..99 with files 001..255).
 // The last folder and file are stored in the EEPROM and resumed after power-up.
 // The screen shows play/pause state and battery level in the title bar, folder and
-// file number in large 7-segment digits and the volume as a bar graph.
+// file number in large 7-segment digits (with the number of folders and files
+// below their symbols) and the volume as a bar graph.
 //
 //                                  +-\/-+
 // Buttons (ADC0) ----------- PB5  1|°   |8  Vcc
@@ -173,13 +174,25 @@ uint8_t BAT_read(void) {
 
 // Screen layout (128x64 OLED, rows 0..15 yellow, rows 16..63 blue):
 // - title bar  (y  4): play/pause icon, title, battery icon
-// - main area  (y 19): folder icon and number (left), note icon and file (right)
+// - main area  (y 19): folder icon above number of folders and folder number (left),
+//                      note icon above number of files and file number (right)
 // - volume bar (y 56): speaker icon, one bar per volume step, volume (right aligned)
 uint8_t screen;                                 // current screen
 
 // Draw string from flash horizontally centered
 void UI_printCenter(uint8_t y, const char* str) {
   OLED_print((OLED_WIDTH - OLED_textWidth(strlen_P(str))) / 2, y, str);
+}
+
+// Draw number with 5x8 font horizontally centered at (cx)
+void UI_printNumber(uint8_t cx, uint8_t y, uint8_t value) {
+  uint8_t digits = (value >= 100) ? 3 : (value >= 10) ? 2 : 1;
+  uint8_t x = cx - OLED_textWidth(digits) / 2 + (digits - 1) * 6; // last digit
+  do {
+    OLED_drawChar(x, y, '0' + value % 10);      // draw digit
+    value /= 10;                                // next digit
+    x -= 6;
+  } while(--digits);
 }
 
 // Draw number with 7-segment digits (with leading zeros)
@@ -235,15 +248,19 @@ void UI_draw(void) {
       else       OLED_drawBitmap(0, 4, 7, 8, ICON_PLAY);
       OLED_print(12, 4, TXT_TITLE);
       UI_drawBattery(111, 4);
-      // Folder and file
-      OLED_drawBitmap(2, 31, 13, 16, ICON_FOLDER);
+      // Folder: icon, number of folders, current folder
+      OLED_drawBitmap(5, 25, 13, 16, ICON_FOLDER);
+      UI_printNumber(11, 38, folders);
       UI_drawNumber(24, 19, folder, 2);
+      // File: icon, number of files, current file
       if(file < 100) {
-        OLED_drawBitmap(72, 31, 10, 16, ICON_NOTE);
+        OLED_drawBitmap(76, 25, 10, 16, ICON_NOTE);
+        UI_printNumber(80, 38, files);
         UI_drawNumber(92, 19, file, 2);
       }
       else {                                    // three digits: move to the left
-        OLED_drawBitmap(67, 31, 10, 16, ICON_NOTE);
+        OLED_drawBitmap(65, 25, 10, 16, ICON_NOTE);
+        UI_printNumber(70, 38, files);
         UI_drawNumber(81, 19, file, 3);
       }
       // Volume bar

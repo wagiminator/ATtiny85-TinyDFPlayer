@@ -45,14 +45,14 @@ If you want to use the 3D-printed case, first install a [70 * 40 mm speaker](htt
 ![pic6.jpg](https://raw.githubusercontent.com/wagiminator/ATtiny85-TinyDFPlayer/master/documentation/TinyDFPlayer_pic6.jpg)
 
 # Firmware
-The firmware v2.x is a complete rewrite in plain C for avr-gcc. It no longer needs any Arduino libraries and takes about 4.9 KB of flash and 200 bytes of static RAM (v1.2: 6.5 KB). Version 2.1 adds a graphical user interface that uses the full resolution of the OLED.
+The firmware v2.x is a complete rewrite in plain C for avr-gcc. It no longer needs any Arduino libraries and takes about 5 KB of flash and 200 bytes of static RAM (v1.2: 6.5 KB). Version 2.1 added a graphical user interface that uses the full resolution of the OLED, version 2.2 also shows the number of folders and files.
 
 ## Features
 - Plays the MP3 files of the SD card with the folder-play function of the DFPlayer (folders 01..99, files 001..255).
 - Plays the files of a folder one after the other in an endless loop, NEXT jumps to the next file, PREV to the next folder, OK pauses and resumes.
 - Volume control with the wheel potentiometer (31 steps). The volume is read before the first file starts.
 - Remembers the last folder and file in the EEPROM and continues there after switching on. The EEPROM layout is the same as in v1.x, so the position is kept when updating from an older version.
-- Graphical user interface on the 128x64 OLED: play/pause symbol and battery level in the title bar, folder and file number in large 7-segment digits, volume as a bar graph with one bar per step.
+- Graphical user interface on the 128x64 OLED: play/pause symbol and battery level in the title bar, folder and file number in large 7-segment digits with the number of folders and files below the symbols, volume as a bar graph with one bar per step.
 - Measures the battery voltage, pauses playback when the battery is empty and continues automatically after recharging.
 - Robust communication with the DFPlayer: interrupt-driven full-duplex serial connection, checksum test of all messages, duplicate "track finished" messages are ignored, empty or missing folders are skipped.
 - Shows an error message if no SD card or no folders are found.
@@ -86,7 +86,7 @@ The structure follows the [MCU Templates](https://github.com/wagiminator/MCU-Tem
 
 **Timing and sleep.** Timer1 generates a 1 ms system tick in CTC mode. The main loop runs every 20 ms: it handles the messages of the DFPlayer, reads the potentiometer and the buttons and checks the battery every 40 seconds. In between, the ATtiny sleeps in IDLE mode, from which every interrupt (system tick, serial connection) wakes it up immediately. POWER-DOWN is not possible, as Timer0 has to keep running for the serial connection. Compared to the DFPlayer and the OLED, the ATtiny's share of the current consumption is small anyway.
 
-**Display.** A frame buffer for the 128x64 OLED would need 1 KB, twice the RAM of the ATtiny85. The screen is therefore rendered page by page: the SSD1306 organizes its memory in eight pages of 8 pixel rows each. For every page, a 128-byte buffer is cleared, the drawing function of the screen is called and the page is sent via I2C. All drawing functions (rectangles, bitmaps, characters, 7-segment digits) only change the pixels that lie on the current page, so elements can be placed at any position, also across page borders. A complete screen takes about 50 ms and is only drawn when something has changed. The upper 16 pixel rows of the display are yellow, the rest is blue: the title bar with play/pause symbol, title and battery level lies in the yellow part, the folder number (left) and the file number (right) are shown in the blue part with the 13x32 7-segment font of the MCU Templates, below them the volume with one bar per step. File numbers above 99 are shown with three digits. The fonts, symbols and texts are stored in the flash memory.
+**Display.** A frame buffer for the 128x64 OLED would need 1 KB, twice the RAM of the ATtiny85. The screen is therefore rendered page by page: the SSD1306 organizes its memory in eight pages of 8 pixel rows each. For every page, a 128-byte buffer is cleared, the drawing function of the screen is called and the page is sent via I2C. All drawing functions (rectangles, bitmaps, characters, 7-segment digits) only change the pixels that lie on the current page, so elements can be placed at any position, also across page borders. A complete screen takes about 50 ms and is only drawn when something has changed. The upper 16 pixel rows of the display are yellow, the rest is blue: the title bar with play/pause symbol, title and battery level lies in the yellow part, the folder number (left) and the file number (right) are shown in the blue part with the 13x32 7-segment font of the MCU Templates, each next to a symbol with the total number of folders or files below it. At the bottom follows the volume with one bar per step. File numbers above 99 are shown with three digits; symbol and total then move a little to the left. The fonts, symbols and texts are stored in the flash memory.
 
 **Buttons and potentiometer.** The three buttons pull the RESET pin (PB5) down via the resistor chain R9..R11 against the pull-up resistor R1 (and the internal pull-up of the RESET pin), so each button gives a different voltage. The voltage never falls below 40% of VCC, so the pin keeps its reset function and can still be read by the ADC. The firmware averages eight ADC samples and compares the result with thresholds half-way between the values of the buttons (config.h). A button only counts if it gives the same result in two successive loops (20 ms apart); the action takes place once when the button is pressed. The potentiometer is also averaged over eight samples, gets a hysteresis of 8 ADC steps and is scaled to the volume range 0..30.
 
@@ -195,8 +195,8 @@ Note that, as in the original firmware, the PREV button switches to the *next fo
 |Area|Content|
 |:-|:-|
 |title bar (yellow)|play or pause symbol, title, battery level (four segments)|
-|left|current folder (folder symbol and number)|
-|right|current file (note symbol and number)|
+|left|folder symbol with the number of folders below it, current folder in large digits|
+|right|note symbol with the number of files in the folder below it, current file in large digits|
 |bottom|volume as bar graph (one bar per step) and number|
 
 If the SD card is missing, can't be read or has no folders, the display shows "ERROR - Check SD-Card and start again !". The firmware then stops; switch the device off, check the SD card and switch it on again. When the battery is empty, playback is paused and the display shows "Battery empty - Please recharge !". To charge the battery, connect a 5V power supply via the micro USB port (the red LED lights up while charging, the blue one when the battery is full). Playback continues automatically as soon as the battery is charged to 10%.
